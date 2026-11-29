@@ -198,6 +198,8 @@ def _serialize_state() -> dict:
         "_user_set_max_trades":      _user_set_max_trades,
         "bot_paused":                bot_paused,
         "MIN_SCORE_CUSTOM":          MIN_SCORE_CUSTOM,
+        "HTF_FVG_LONG_MODE":        HTF_FVG_LONG_MODE,
+        "HTF_SUPLONG_MODE":          HTF_SUPLONG_MODE,
         "MIN_SCORE_RELAXED_CUSTOM":  MIN_SCORE_RELAXED_CUSTOM,
         "BTC_CORR_FILTER_ON":        BTC_CORR_FILTER_ON,
         "STOCH_POSITION_GATE_ENABLED": STOCH_POSITION_GATE_ENABLED,
@@ -249,6 +251,7 @@ def load_state():
     """
     global BOT_MODE, MAX_SL_LOSS_PCT, MARGIN_RATIO, FIXED_LEVERAGE, MAX_OPEN_TRADES
     global _user_set_max_trades, bot_paused, MIN_SCORE_CUSTOM, MIN_SCORE_RELAXED_CUSTOM
+    global HTF_FVG_LONG_MODE, HTF_SUPLONG_MODE
     global BTC_CORR_FILTER_ON, _ACTIVE_MODE_FILTER, _DIRECTION_FILTER, TP1_PARTIAL
     global STOCH_POSITION_GATE_ENABLED
     global _PAIR_SELECTION, EVAL_ENABLED, EVAL_STREAK_TRIGGER
@@ -282,6 +285,16 @@ def load_state():
         bot_paused               = data.get("bot_paused",               bot_paused)
         MIN_SCORE_CUSTOM         = data.get("MIN_SCORE_CUSTOM",         MIN_SCORE_CUSTOM)
         MIN_SCORE_RELAXED_CUSTOM = data.get("MIN_SCORE_RELAXED_CUSTOM", MIN_SCORE_RELAXED_CUSTOM)
+        try:
+            _fvm = int(data.get("HTF_FVG_LONG_MODE", HTF_FVG_LONG_MODE))
+            HTF_FVG_LONG_MODE = _fvm if _fvm in (0, 1, 2) else 0
+        except Exception:
+            pass
+        try:
+            _spm = int(data.get("HTF_SUPLONG_MODE", HTF_SUPLONG_MODE))
+            HTF_SUPLONG_MODE = _spm if _spm in (0, 1, 2) else 0
+        except Exception:
+            pass
         # 1:1 DENGAN BASE: filter korelasi BTC/BTCD SELALU aktif (base tidak punya
         # toggle). Kalau False, btcd_trend dipaksa "FLAT" -> macro_pts 0 -> skor beda.
         BTC_CORR_FILTER_ON       = True
@@ -3542,6 +3555,182 @@ def _demand_buyer_reaction(df: pd.DataFrame, z_lo: float, z_hi: float, atr: floa
         return False, f"error {e}"
 
 
+def _htf_support_long_check(pair: str, entry_tf: str):
+    """
+    Cek setup LONG di zona support multi-touch TF tinggi. Return (zone_lo, zone_hi, wick_ref, info) atau None.
+    wick_ref = min(dasar zona, ekor terendah di jendela sentuhan) -> dipakai _dz_entry_sl_tp (SL = wick_ref - buffer ATR).
+    Konfirmasi candle dilakukan sesudahnya oleh _demand_buyer_reaction di analyze_pair.
+    Hanya candle TF zona yang SUDAH tutup dipakai (candle terakhir diabaikan).
+    """
+    try:
+        import numpy as np
+        SPL_STATS["checks"] += 1
+        tf = SPL_TF_MAP.get(HTF_SUPLONG_MODE, "4h")
+        df_z = fetch_ohlcv_safe(pair, tf, limit=SPL_CANDLES)
+        if df_z is None or len(df_z) < 80:
+            SPL_STATS["fetch_fail"] += 1
+            return None
+        df_e = fetch_ohlcv(pair, entry_tf, limit=250)
+        if df_e is None or len(df_e) < DZ_TOUCH_BARS + 5:
+            return None
+        d = df_z.iloc[:-1]
+        atr_z = calculate_atr(d)
+        atr_e = calculate_atr(df_e)
+        if not atr_z or atr_z <= 0 or not atr_e or atr_e <= 0:
+            return None
+        l = d["low"].astype(float).values
+        c = d["close"].astype(float).values
+        n = len(d)
+        L = SPL_PIVOT_LEN
+        start = max(L, n - SPL_LOOKBACK_MAP.get(HTF_SUPLONG_MODE, 300))
+        piv = []
+        for i in range(start, n - L):
+            if l[i] < l[i - L:i].min() and l[i] <= l[i + 1:i + L + 1].min():   # strict di kiri: lows kembar/datar bukan pivot
+                if piv and i - piv[-1] < SPL_MIN_SEP:
+                    if l[i] < l[piv[-1]]:
+                        piv[-1] = i          # dua pivot berdekatan = satu sentuhan, ambil yang lebih rendah
+                    continue
+                piv.append(i)
+        if len(piv) < SPL_MIN_TOUCHES:
+            SPL_STATS["no_zone"] += 1
+            return None
+        tol = SPL_TOL_ATR * atr_z
+        rec = df_e.iloc[-DZ_TOUCH_BARS:]
+        lows_e = rec["low"].astype(float).values
+        highs_e = rec["high"].astype(float).values
+        last_close = float(df_e["close"].iloc[-1])
+        buf = RZ_SL_BUF_ATR * atr_e
+        found_zone = False
+        seen = set()
+        for a in reversed(piv):
+            mem = [j for j in piv if abs(l[j] - l[a]) <= tol]
+            if len(mem) < SPL_MIN_TOUCHES or mem[-1] - mem[0] < SPL_MIN_SPAN:
+                continue
+            zlo = float(min(l[j] for j in mem))
+            zhi = float(max(l[j] for j in mem) + SPL_ZONE_PAD_ATR * atr_z)
+            key = (round(zlo, 8), round(zhi, 8))
+            if key in seen:
+                continue
+            seen.add(key)
+            if (zhi - zlo) > SPL_MAX_ZONE_ATR * atr_z:
+                continue
+            if c[-1] < zlo - SPL_BREAK_ATR * atr_z:
+                continue                      # zona sudah jebol
+            found_zone = True
+            if not bool(((lows_e <= zhi) & (highs_e >= zlo)).any()):
+                continue                      # harga belum menyentuh zona
+            if last_close <= zlo:
+                continue
+            wick_ref = float(min(zlo, lows_e.min()))
+            if (last_close - (wick_ref - buf)) > SPL_MAX_SL_ATR * atr_e:
+                SPL_STATS["sl_too_wide"] += 1
+                continue
+            SPL_STATS["touched"] += 1
+            info = {
+                "tf":             tf,
+                "touches":        int(len(mem)),                                   # jumlah sentuhan (pivot low) di zona
+                "zone_pct":       round(float((zhi - zlo) / zhi * 100), 3),        # lebar zona % harga
+                "zone_atr":       round(float((zhi - zlo) / atr_z), 3),            # lebar zona / ATR TF zona
+                "span_bars":      int(mem[-1] - mem[0]),                           # rentang sentuhan pertama-terakhir (candle TF zona)
+                "last_touch_age": int(n - 1 - mem[-1]),                            # umur sentuhan terakhir (candle TF zona)
+                "sweep":          int(lows_e.min() < zlo),                         # 1 = ekor tembus dasar zona lalu kembali
+                "close_pos":      round(float((last_close - zlo) / (zhi - zlo)), 3),  # posisi close: 0 = dasar zona, 1 = tepi atas, >1 = di atas zona
+            }
+            return zlo, zhi, wick_ref, info
+        if not found_zone:
+            SPL_STATS["no_zone"] += 1
+        return None
+    except Exception as e:  # noqa: BLE001
+        SPL_STATS["errors"] = SPL_STATS.get("errors", 0) + 1
+        if SPL_STATS["errors"] <= 3:
+            print(f"  ⚠️ Support-long error {pair}: {e!r}")
+        return None
+
+
+def _htf_fvg_long_check(pair: str, entry_tf: str):
+    """
+    Cek setup LONG di FVG bullish TF tinggi. Return (gap_lo, gap_hi, gap_lo) atau None.
+    (nilai ke-3 = acuan SL: dasar gap, dipakai _dz_entry_sl_tp sehingga SL = dasar gap - buffer ATR)
+    FVG valid: candle impuls bullish (body besar, close di atas high N candle sebelumnya), gap = low candle-3 - high candle-1
+    >= FVL_MIN_GAP_ATR x ATR; belum termitigasi (tidak ada close < dasar gap, tidak ada low < dasar gap sesudahnya);
+    harga entry TF menyentuh gap dalam DZ_TOUCH_BARS candle terakhir dan tidak menembus dasar gap - buffer SL.
+    Hanya candle TF zona yang SUDAH tutup dipakai (candle terakhir diabaikan).
+    """
+    try:
+        import numpy as np
+        FVL_STATS["checks"] += 1
+        tf = FVL_TF_MAP.get(HTF_FVG_LONG_MODE, "1h")
+        df_z = fetch_ohlcv_safe(pair, tf, limit=300)
+        if df_z is None or len(df_z) < 40:
+            FVL_STATS["fetch_fail"] += 1
+            return None
+        df_e = fetch_ohlcv(pair, entry_tf, limit=250)
+        if df_e is None or len(df_e) < DZ_TOUCH_BARS + 5:
+            return None
+        d = df_z.iloc[:-1]
+        atr_z = calculate_atr(d)
+        atr_e = calculate_atr(df_e)
+        if not atr_z or atr_z <= 0:
+            return None
+        o = d["open"].astype(float).values
+        h = d["high"].astype(float).values
+        l = d["low"].astype(float).values
+        c = d["close"].astype(float).values
+        n = len(d)
+        rec = df_e.iloc[-DZ_TOUCH_BARS:]
+        lows_e = rec["low"].astype(float).values
+        highs_e = rec["high"].astype(float).values
+        last_close = float(df_e["close"].iloc[-1])
+        buf = RZ_SL_BUF_ATR * (atr_e or 0.0)
+        found_any = False
+        for i in range(n - 2, max(1, n - 1 - FVL_LOOKBACK), -1):   # terbaru dulu
+            gap_lo, gap_hi = h[i - 1], l[i + 1]
+            gap = gap_hi - gap_lo
+            if gap <= 0 or gap < FVL_MIN_GAP_ATR * atr_z:
+                continue
+            rng = h[i] - l[i]
+            if rng <= 0 or c[i] <= o[i] or (c[i] - o[i]) / rng < FVL_BODY_MIN:
+                continue
+            if FVL_BREAK_BARS > 0 and i - 1 >= 0:
+                prev_hi = h[max(0, i - FVL_BREAK_BARS):i].max()
+                if c[i] <= prev_hi:
+                    continue
+            after_c = c[i + 2:]
+            after_l = l[i + 2:]
+            if len(after_c) and (after_c.min() < gap_lo or after_l.min() < gap_lo):
+                continue   # sudah termitigasi / ditembus dasar gap
+            found_any = True
+            touched = bool(((lows_e <= gap_hi) & (highs_e >= gap_lo)).any())
+            if not touched:
+                continue
+            if last_close <= gap_lo or lows_e.min() < gap_lo - buf:
+                continue
+            FVL_STATS["touched"] += 1
+            _tm = (lows_e <= gap_hi) & (highs_e >= gap_lo)
+            _tidx = np.where(_tm)[0]
+            _tmin = float(lows_e[_tm].min())
+            info = {
+                "tf":          tf,
+                "gap_atr":     round(float(gap / atr_z), 3),            # ukuran gap / ATR TF zona
+                "gap_pct":     round(float(gap / gap_hi * 100), 3),     # ukuran gap % harga
+                "age_bars":    int(n - 1 - (i + 1)),                    # umur FVG (candle TF zona sejak terbentuk)
+                "imp_body":    round(float((c[i] - o[i]) / rng), 3),    # body candle impuls / range
+                "imp_atr":     round(float(rng / atr_z), 3),            # range candle impuls / ATR
+                "touch_depth": round(float(min(1.0, max(0.0, (gap_hi - _tmin) / gap))), 3),  # 0 = baru kena tepi atas, 1 = sampai dasar
+                "touch_ago":   int(len(lows_e) - 1 - _tidx[-1]),        # candle entry TF sejak sentuhan terakhir
+                "close_pos":   round(float((last_close - gap_lo) / gap), 3),  # posisi close terakhir: 0 = dasar, 1 = atas gap, >1 = di atas gap
+            }
+            return float(gap_lo), float(gap_hi), float(gap_lo), info
+        if not found_any:
+            FVL_STATS["no_fvg"] += 1
+        return None
+    except Exception as e:  # noqa: BLE001
+        FVL_STATS["errors"] = FVL_STATS.get("errors", 0) + 1
+        if FVL_STATS["errors"] <= 3:   # jangan banjir log, tapi jangan diam
+            print(f"  ⚠️ FVG-long error {pair}: {e!r}")
+        return None
+
+
 def _htf_supply_short_check(pair: str, entry_tf: str):
     """
     Cek setup SHORT di supply TF tinggi. Return (zone_lo, zone_hi, wick_high) atau None.
@@ -6312,6 +6501,53 @@ SZ_STATS = {"checks": 0, "fetch_fail": 0, "no_bear_ob": 0, "touched": 0, "after_
 SZ_REQUIRE_BTC_NOT_UP = True    # SHORT di supply ditolak kalau BTC 15m sedang naik (BULLISH)
 SZ_REQUIRE_HTF_DI     = True    # SHORT di supply ditolak kalau tren 1h melawan (selisih DI < SZ_MIN_DI_GAP)
 SZ_MIN_DI_GAP         = 0.0     # 0 = tren 1h minimal tidak melawan SHORT; naikkan (mis. 5) kalau mau tren 1h turun jelas
+
+# ── LONG DI FVG BULLISH + REAKSI BUYER (2026-11-29) ─────────────────────────────────────────────────
+# Pasangan LONG untuk SHORT supply, supaya bot tidak bergantung pada SHORT saja. Jalur SHORT TIDAK diubah:
+# FVG-long hanya dicek kalau pair itu TIDAK sedang punya setup SHORT supply.
+# Setup: FVG bullish (gap antara high candle-1 dan low candle-3 di sekitar candle impuls bullish yang menembus high N candle
+# sebelumnya), belum termitigasi (tidak ada close di bawah dasar gap, low tidak menembus dasar gap), harga RETEST masuk gap
+# dalam DZ_TOUCH_BARS candle entry TF terakhir, lalu ada reaksi buyer + candle close bullish (pakai _demand_buyer_reaction).
+# SL = di bawah DASAR gap (paling bawah) - RZ_SL_BUF_ATR x ATR. TP = SINGLE_TP_R_MULT (RR sama dengan SHORT).
+# 0 = mati (default) | 1 = FVG chart 1H | 2 = FVG chart 4H. Di backtest: --fvg-long 1.
+HTF_FVG_LONG_MODE     = 0
+FVL_TF_MAP            = {1: "1h", 2: "4h"}
+FVL_LOOKBACK          = 60      # cari FVG di N candle TF zona terakhir
+FVL_MIN_GAP_ATR       = 0.25    # ukuran gap minimal = 0.25 x ATR TF zona (gap kecil diabaikan)
+FVL_BODY_MIN          = 0.50    # candle impuls (tengah) body >= 50% dari rangenya dan bullish
+FVL_BREAK_BARS        = 10      # candle impuls harus close di atas high N candle sebelumnya (displacement/BOS). 0 = tidak dipakai
+FVL_REQUIRE_BTC_NOT_DOWN = True # LONG FVG ditolak kalau BTC 15m sedang turun (cermin SZ_REQUIRE_BTC_NOT_UP)
+FVL_REQUIRE_HTF_DI    = True    # LONG FVG ditolak kalau tren 1h melawan (cermin SZ_REQUIRE_HTF_DI)
+FVL_MIN_DI_GAP        = 0.0
+FVL_STATS = {"checks": 0, "fetch_fail": 0, "no_fvg": 0, "touched": 0, "after_bos": 0, "signals": 0,
+             "block_di": 0, "block_btc": 0, "errors": 0}   # diagnosa (dibaca backtest)
+
+# ── LONG DI ZONA SUPPORT MULTI-TOUCH (2026-11-29) ───────────────────────────────────────────────────
+# Pengganti/pendamping FVG-long. Jalur SHORT TIDAK diubah (dicek hanya kalau pair tidak punya setup SHORT supply).
+# Zona = beberapa pivot low TF zona yang menumpuk di harga yang sama (>= SPL_MIN_TOUCHES sentuhan, terpisah >= SPL_MIN_SEP candle,
+# rentang >= SPL_MIN_SPAN candle). Zona gugur kalau close TF zona terakhir sudah jauh di bawah dasar zona (SPL_BREAK_ATR).
+# Trigger: harga entry-TF menyentuh zona dalam DZ_TOUCH_BARS candle terakhir, lalu KONFIRMASI = _demand_buyer_reaction
+# (candle close bullish, ekor bawah panjang di zona atau sudah mantul >= DZ_REACTION_BOUNCE_ATR ATR). Sweep (ekor tembus dasar
+# zona lalu close kembali di atasnya) diperbolehkan; SL ditaruh di bawah ekor terendah. SL = min(dasar zona, ekor terendah) - RZ_SL_BUF_ATR x ATR.
+# TP = SINGLE_TP_R_MULT (RR sama dengan SHORT). 0 = mati (default) | 1 = zona 4H | 2 = zona 1D. Backtest: su1 / --sup-long 1.
+HTF_SUPLONG_MODE      = 0
+SPL_TF_MAP            = {1: "4h", 2: "1d"}
+SPL_LOOKBACK_MAP      = {1: 330, 2: 180}   # berapa candle TF zona ke belakang yang dicari pivotnya
+SPL_CANDLES           = 500
+SPL_PIVOT_LEN         = 3       # pivot low: paling rendah dibanding 3 candle kiri & kanan
+SPL_MIN_SEP           = 6       # jarak minimal antar sentuhan (candle TF zona) supaya dihitung sentuhan terpisah
+SPL_TOL_ATR           = 0.6     # pivot low dianggap satu zona kalau selisih harganya <= 0.6 x ATR TF zona
+SPL_MIN_TOUCHES       = 3
+SPL_MIN_SPAN          = 24      # sentuhan pertama dan terakhir minimal berjarak 24 candle TF zona
+SPL_ZONE_PAD_ATR      = 0.25    # tepi atas zona = low pivot tertinggi + 0.25 x ATR
+SPL_MAX_ZONE_ATR      = 1.5     # zona lebih lebar dari 1.5 x ATR TF zona = bukan zona rapat, dibuang
+SPL_BREAK_ATR         = 0.5     # close TF zona terakhir < dasar zona - 0.5 x ATR = zona sudah jebol
+SPL_MAX_SL_ATR        = 5.0     # jarak entry-SL maksimal (dalam ATR entry TF); lebih lebar dibuang
+SPL_REQUIRE_BTC_NOT_DOWN = True # ditolak kalau BTC 15m sedang turun
+SPL_REQUIRE_HTF_DI    = False   # mantul dari support wajar terjadi saat DI 1h masih turun, jadi default tidak dipakai
+SPL_MIN_DI_GAP        = 0.0
+SPL_STATS = {"checks": 0, "fetch_fail": 0, "no_zone": 0, "touched": 0, "sl_too_wide": 0, "after_bos": 0, "signals": 0,
+             "block_di": 0, "block_btc": 0, "errors": 0}   # diagnosa (dibaca backtest)
 RZ_OB_SIZE            = 5       # size struktur internal LuxAlgo
 # Pilih OB: 0 = terdekat dari harga | 1 = 'origin' = OB dengan pergerakan lanjutan terbesar sesudahnya (asal impuls). Token `zp0`/`zp1`.
 RZ_OB_PICK            = 1
@@ -13881,7 +14117,7 @@ EVAL_STREAK_STEP    = 2       # lalu kirim lagi tiap +N (3, 5, 7, ...)
 EVAL_LOOKBACK       = 60      # jumlah trade sebelum rangkaian rugi yang dipakai sebagai pembanding
 EVAL_BENCH_WR       = 53.6    # winrate acuan: zona merah, 3 periode backtest 2026 (153 trade)
 
-_EV_SRC_NAME = {"SUPPLY": "zona merah", "DEMAND": "demand", "OB": "OB", "FVG": "FVG", "SWING": "swing", "HTFZ": "zona HTF"}
+_EV_SRC_NAME = {"SUPPLY": "zona merah", "DEMAND": "demand", "FVGL": "FVG demand", "SUPL": "support zone", "OB": "OB", "FVG": "FVG", "SWING": "swing", "HTFZ": "zona HTF"}
 
 
 def _ev_esc(x) -> str:
@@ -15960,6 +16196,108 @@ def cmd_setscoreupto(parts: list):
     )
 
 
+def cmd_suplong(parts: list):
+    """
+    /suplong            → lihat status
+    /suplong on | 1     → LONG di zona support multi-touch 4H
+    /suplong 2          → zona support 1D
+    /suplong off | 0    → matikan (jalur SHORT tidak terpengaruh)
+    Tersimpan di state (aman saat restart). Berlaku di scan berikutnya.
+    """
+    global HTF_SUPLONG_MODE
+
+    def _status() -> str:
+        if not HTF_SUPLONG_MODE:
+            return "<b>MATI</b>"
+        tf = SPL_TF_MAP.get(HTF_SUPLONG_MODE, "?").upper()
+        return f"<b>NYALA</b> (zona {tf}, min {SPL_MIN_TOUCHES} sentuhan, RR {SINGLE_TP_R_MULT:g}R, SL di bawah zona/ekor)"
+
+    if len(parts) < 2:
+        st = SPL_STATS
+        send_telegram_raw(
+            "🟦 <b>LONG di zona support</b>\n"
+            f"Status: {_status()}\n"
+            f"Diagnosa sejak start: dicek {st.get('checks', 0)} | zona tersentuh {st.get('touched', 0)} | "
+            f"SL terlalu lebar {st.get('sl_too_wide', 0)} | ditolak BTC {st.get('block_btc', 0)} | sinyal {st.get('signals', 0)} | error {st.get('errors', 0)}\n\n"
+            "<code>/suplong on</code> → nyalakan (zona 4H)\n"
+            "<code>/suplong 2</code> → zona 1D\n"
+            "<code>/suplong off</code> → matikan"
+        )
+        return
+
+    tok = parts[1].strip().lower()
+    if tok in ("on", "1"):
+        new = 1
+    elif tok in ("off", "0"):
+        new = 0
+    elif tok == "2":
+        new = 2
+    else:
+        send_telegram_raw("⚠️ Pilihan: <code>on</code>, <code>1</code>, <code>2</code>, <code>off</code>, <code>0</code>.")
+        return
+
+    old = _status()
+    HTF_SUPLONG_MODE = new
+    save_state()
+    send_telegram_raw(
+        "✅ <b>LONG zona support diubah</b>\n"
+        f"Sebelum : {old}\n"
+        f"Sekarang: {_status()}\n"
+        "ℹ️ Berlaku di scan berikutnya. SHORT supply tidak berubah."
+    )
+
+
+def cmd_fvglong(parts: list):
+    """
+    /fvglong            → lihat status
+    /fvglong on         → nyalakan LONG di FVG bullish 1H (sama dengan 1)
+    /fvglong 1 | 2      → 1 = FVG 1H, 2 = FVG 4H
+    /fvglong off | 0    → matikan (jalur SHORT tidak terpengaruh)
+    Tersimpan di state (aman saat restart). Berlaku di scan berikutnya.
+    """
+    global HTF_FVG_LONG_MODE
+
+    def _status() -> str:
+        if not HTF_FVG_LONG_MODE:
+            return "<b>MATI</b>"
+        tf = FVL_TF_MAP.get(HTF_FVG_LONG_MODE, "?").upper()
+        return f"<b>NYALA</b> (FVG {tf}, RR {SINGLE_TP_R_MULT:g}R, SL di bawah dasar gap)"
+
+    if len(parts) < 2:
+        st = FVL_STATS
+        send_telegram_raw(
+            "🟢 <b>LONG di FVG bullish</b>\n"
+            f"Status: {_status()}\n"
+            f"Diagnosa sejak start: dicek {st.get('checks', 0)} | gap tersentuh {st.get('touched', 0)} | "
+            f"ditolak DI {st.get('block_di', 0)} | ditolak BTC {st.get('block_btc', 0)} | sinyal {st.get('signals', 0)}\n\n"
+            "<code>/fvglong on</code> → nyalakan (FVG 1H)\n"
+            "<code>/fvglong 2</code> → FVG 4H\n"
+            "<code>/fvglong off</code> → matikan"
+        )
+        return
+
+    tok = parts[1].strip().lower()
+    if tok in ("on", "1"):
+        new = 1
+    elif tok in ("off", "0"):
+        new = 0
+    elif tok == "2":
+        new = 2
+    else:
+        send_telegram_raw("⚠️ Pilihan: <code>on</code>, <code>1</code>, <code>2</code>, <code>off</code>, <code>0</code>.")
+        return
+
+    old = _status()
+    HTF_FVG_LONG_MODE = new
+    save_state()
+    send_telegram_raw(
+        "✅ <b>LONG FVG diubah</b>\n"
+        f"Sebelum : {old}\n"
+        f"Sekarang: {_status()}\n"
+        "ℹ️ Berlaku di scan berikutnya. SHORT supply tidak berubah."
+    )
+
+
 def _pairs_norm(tok: str):
     """BTC -> BTCUSDT, shib -> 1000SHIBUSDT (kalau ada di daftar bot)."""
     t = tok.strip().upper().replace("/", "").replace("-", "").replace("_", "")
@@ -16813,6 +17151,8 @@ def cmd_backtest(parts):
       /backtest 60 15 2026-10-11 randsmc  → acak dgn struktur exit mirip smc2 (TP1 1R, TP2 3R, SL 1.5xATR)
       /backtest 30 15 dz1  → LONG di demand 1D + reaksi buyer (tanpa BOS) | dz2 = demand 1W
       /backtest 30 15 sz1  → SHORT di supply (OB merah LuxAlgo) 1H + reaksi seller (tanpa BOS) | sz2=4H sz3=1D sz4=1W
+      /backtest 30 15 su1  → LONG di zona support multi-touch 4H + konfirmasi candle (SL di bawah zona/ekor, RR sama SHORT), jalan bareng SHORT supply | su2 = zona 1D | su0 = off
+      /backtest 30 15 fv1  → LONG di FVG bullish 1H + reaksi buyer (SL di dasar gap, RR sama SHORT), jalan bareng SHORT supply | fv2 = FVG 4H | fv0 = off
       /backtest 30 15 sz1 sg0 → sama, tapi pengaman SHORT (BTC naik / tren 1h melawan) DIMATIKAN, untuk pembanding
     /backtest status | stop | last
     Berjalan sebagai proses TERPISAH (backtest.py) — tidak menyentuh trade_log.json,
@@ -16880,7 +17220,7 @@ def cmd_backtest(parts):
             _tok = parts[4].strip().lower()
             # Token ke-5 boleh langsung opsi (sr1.2 / pb / dl5 / dw5 / mt3) tanpa
             # harus isi mode strategi — mode default (SMC bot) dipakai.
-            if _re.fullmatch(r"pb|flip|(?:sr|be)\d+(?:\.\d+)?|(?:dl|dw|mt|wl|ml|mw|rk|sf|sb|rz|rs|zs|zp|rg|dz|sz|sg)\d+(?:\.\d+)?", _tok):
+            if _re.fullmatch(r"pb|flip|(?:sr|be)\d+(?:\.\d+)?|(?:dl|dw|mt|wl|ml|mw|rk|sf|sb|rz|rs|zs|zp|rg|dz|sz|sg|fv|su)\d+(?:\.\d+)?", _tok):
                 parts = list(parts[:4]) + ["-"] + list(parts[4:])
                 _tok = "-"
             _m = _re.fullmatch(r"(rand|randsmc)(\d*)", _tok)
@@ -16951,17 +17291,17 @@ def cmd_backtest(parts):
                     extra_args += ["--ema-pullback", "gate"]
                     mode_label += " pb"
                     continue
-                _lm = _re.fullmatch(r"(dl|dw|mt|wl|ml|mw|rk|sf|sb|rz|rs|zs|zp|rg|dz|sz|sg)(\d+(?:\.\d+)?)", _x.strip().lower())
+                _lm = _re.fullmatch(r"(dl|dw|mt|wl|ml|mw|rk|sf|sb|rz|rs|zs|zp|rg|dz|sz|sg|fv|su)(\d+(?:\.\d+)?)", _x.strip().lower())
                 if not _lm:
                     raise ValueError("limit")
-                _flag = {"dl": "--daily-loss-pct", "dw": "--daily-win-pct", "mt": "--max-trades-day", "wl": "--weekly-loss-pct", "ml": "--monthly-loss-pct", "mw": "--monthly-win-pct", "rk": "--risk", "sf": "--struct-filter", "sb": "--sl-buffer", "rz": "--retest-zone", "rs": "--research", "zs": "--zone-src", "zp": "--zone-pick", "rg": "--regime-aligned", "dz": "--demand-long", "sz": "--supply-short", "sg": "--supply-guard"}[_lm.group(1)]
+                _flag = {"dl": "--daily-loss-pct", "dw": "--daily-win-pct", "mt": "--max-trades-day", "wl": "--weekly-loss-pct", "ml": "--monthly-loss-pct", "mw": "--monthly-win-pct", "rk": "--risk", "sf": "--struct-filter", "sb": "--sl-buffer", "rz": "--retest-zone", "rs": "--research", "zs": "--zone-src", "zp": "--zone-pick", "rg": "--regime-aligned", "dz": "--demand-long", "sz": "--supply-short", "sg": "--supply-guard", "fv": "--fvg-long", "su": "--sup-long"}[_lm.group(1)]
                 _val = _lm.group(2)
                 if _lm.group(1) == "mt":
                     _val = str(int(float(_val)))
                 extra_args += [_flag, _val]
                 mode_label += f" {_lm.group(1)}{_lm.group(2)}"
     except ValueError:
-        send_telegram_raw("❌ Format: <code>/backtest [hari] [all|jumlah|BTCUSDT,ETHUSDT] [YYYY-MM-DD akhir periode] [rand|rand2|randsmc|smc2|smc2flip|smc2:h4|smc2:btc|smc2:adx|sd|sdflip|ob|obflip|htf|htfflip|fund|fundflip] [pb sr<R> dl<%> dw<%> mt<n> dz1 sz1 sg0]</code>")
+        send_telegram_raw("❌ Format: <code>/backtest [hari] [all|jumlah|BTCUSDT,ETHUSDT] [YYYY-MM-DD akhir periode] [rand|rand2|randsmc|smc2|smc2flip|smc2:h4|smc2:btc|smc2:adx|sd|sdflip|ob|obflip|htf|htfflip|fund|fundflip] [pb sr<R> dl<%> dw<%> mt<n> dz1 sz1 sg0 fv1 su1]</code>")
         return
     days = max(1, min(days, 90))   # 2026-11-17: 60 → 90 (batas backtest.py = 90)
     cmd = _backtest_build_cmd(days, pairs, out_dir, end, rand_seed, extra_args)
@@ -17253,6 +17593,10 @@ def handle_command(text: str):
         cmd_zonestudy(parts)
     elif cmd in ("/setscoreupto", "/setscore"):
         cmd_setscoreupto(parts)
+    elif cmd in ("/fvglong", "/setfvglong"):
+        cmd_fvglong(parts)
+    elif cmd in ("/suplong", "/setsuplong"):
+        cmd_suplong(parts)
     elif cmd in ("/maxtradesperday", "/maxtradeperday", "/maxtradeday"):
         cmd_maxtradesperday(parts)
     elif cmd == "/changeliveordemo":
@@ -17337,6 +17681,12 @@ def handle_command(text: str):
             "  Ubah minimal skor sinyal (FULL &amp; RELAXED) tanpa restart.\n"
             "  <code>/setscoreupto 55 40</code> → FULL 55, RELAXED 40\n"
             "  <code>/setscoreupto 0</code> → reset ke default\n\n"
+            "/suplong [on|1|2|off]\n"
+            "  LONG di zona support multi-touch (pasangan SHORT supply). <code>/suplong</code> lihat status,\n"
+            "  <code>/suplong on</code> zona 4H, <code>/suplong 2</code> zona 1D, <code>/suplong off</code> matikan\n\n"
+            "/fvglong [on|1|2|off]\n"
+            "  LONG di FVG bullish (pasangan SHORT supply). <code>/fvglong</code> lihat status,\n"
+            "  <code>/fvglong on</code> nyalakan (FVG 1H), <code>/fvglong 2</code> FVG 4H, <code>/fvglong off</code> matikan\n\n"
             "/maxopentrade &lt;jumlah&gt;\n"
             "  Ubah max posisi yang boleh dibuka bersamaan (1–20), contoh:\n"
             "  <code>/maxopentrade 3</code>\n\n"
@@ -18275,6 +18625,22 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         _sz_res = _htf_supply_short_check(pair, entry_tf)
         if _sz_res is not None:
             _sz_short, _sz_zone, _sz_wick = True, (_sz_res[0], _sz_res[1]), _sz_res[2]
+    _fv_long = False
+    _fv_info = {}
+    _fv_src = "FVGL"
+    if (HTF_FVG_LONG_MODE or HTF_SUPLONG_MODE) and not _dz_long and not _sz_short:   # SHORT supply selalu didahulukan (jalur SHORT tidak berubah)
+        _fv_res = None
+        if HTF_SUPLONG_MODE:
+            _fv_res = _htf_support_long_check(pair, entry_tf)
+            if _fv_res is not None:
+                _fv_src = "SUPL"
+        if _fv_res is None and HTF_FVG_LONG_MODE:
+            _fv_res = _htf_fvg_long_check(pair, entry_tf)
+        if _fv_res is not None:
+            _dz_long, _dz_zone, _dz_wick = True, (_fv_res[0], _fv_res[1]), _fv_res[2]
+            _fv_long = True
+            _fv_info = _fv_res[3] if len(_fv_res) > 3 else {}
+    _lg_stats = SPL_STATS if _fv_src == "SUPL" else FVL_STATS
     _zone_rev = _dz_long or _sz_short   # setup reversal di zona HTF (LONG demand / SHORT supply): gate arah HTF dilewati
 
     if BLOCK_HTF_RANGING and not RESEARCH_MODE and htf_bias == "RANGING" and not _zone_rev:
@@ -18349,6 +18715,11 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
     if _sz_short and SZ_REQUIRE_HTF_DI and di_gap_htf < SZ_MIN_DI_GAP:
         SZ_STATS["block_di"] += 1
         print(f"  ⛔ [{label}] {pair} SHORT — SUPPLY: tren {htf_tf} melawan SHORT (DI gap {di_gap_htf:.1f} < {SZ_MIN_DI_GAP:g}), skip")
+        return
+    if _fv_long and (SPL_REQUIRE_HTF_DI if _fv_src == "SUPL" else FVL_REQUIRE_HTF_DI) \
+            and di_gap_htf < (SPL_MIN_DI_GAP if _fv_src == "SUPL" else FVL_MIN_DI_GAP):
+        _lg_stats["block_di"] += 1
+        print(f"  ⛔ [{label}] {pair} LONG — {'SUPPORT' if _fv_src == 'SUPL' else 'FVG'}: tren {htf_tf} melawan LONG (DI gap {di_gap_htf:.1f}), skip")
         return
     if TREND_GATE_ON and not RESEARCH_MODE and not _zone_rev:
         _dir_s = "LONG" if trade_direction == "BULLISH" else "SHORT"
@@ -18716,6 +19087,11 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         print(f"  🚫 [{label}] {pair} {dir_str} — BTCD CORR BLOK: {corr_reason}")
         return
 
+    if _fv_long and (SPL_REQUIRE_BTC_NOT_DOWN if _fv_src == "SUPL" else FVL_REQUIRE_BTC_NOT_DOWN) and btc_ltf_dir == "BEARISH":
+        _lg_stats["block_btc"] += 1
+        print(f"  ⛔ [{label}] {pair} LONG — {'SUPPORT' if _fv_src == 'SUPL' else 'FVG'}: BTC {BTC_LTF_TF} sedang turun, skip")
+        return
+
     if _sz_short and SZ_REQUIRE_BTC_NOT_UP and btc_ltf_dir == "BULLISH":
         SZ_STATS["block_btc"] += 1
         print(f"  ⛔ [{label}] {pair} SHORT — SUPPLY: BTC {BTC_LTF_TF} sedang naik, skip")
@@ -18830,7 +19206,7 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         if not _dz_ok:
             print(f"  ⛔ [{label}] {pair} LONG — DEMAND: {_dz_why}, skip")
             return
-        DZ_STATS["after_bos"] += 1   # nama key dipertahankan (dibaca backtest) = lolos reaksi buyer
+        (_lg_stats if _fv_long else DZ_STATS)["after_bos"] += 1   # nama key dipertahankan (dibaca backtest) = lolos reaksi buyer
     elif _sz_short:
         # MODE SUPPLY: tidak pakai BOS/LH+LL. Cukup reaksi seller + candle close bearish.
         _dz_ok, _dz_why = _supply_seller_reaction(df_entry, _rz_lo, _rz_hi, entry_atr)
@@ -18869,7 +19245,11 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         reasons.append(f"Ref TF ({mode.get('ref_tf')}) bias: {ref_bias} {'✅' if ref_aligned else '⚠️'}")
     reasons.append(f"EMA: {ema_reason}")
 
-    if _dz_long:
+    if _fv_long and _fv_src == "SUPL":
+        reasons.append(f"✅ Support {SPL_TF_MAP.get(HTF_SUPLONG_MODE, '?').upper()} ({_fv_info.get('touches', '?')}x sentuh) retest: {_dz_why}")
+    elif _fv_long:
+        reasons.append(f"✅ FVG bullish {FVL_TF_MAP.get(HTF_FVG_LONG_MODE, '?').upper()} retest: {_dz_why}")
+    elif _dz_long:
         reasons.append(f"✅ Demand {'1W' if HTF_DEMAND_MODE == 2 else '1D'}: {_dz_why}")
     elif _sz_short:
         reasons.append(f"✅ Supply {SZ_TF_MAP.get(HTF_SUPPLY_MODE, '?').upper()} (OB bearish): {_dz_why}")
@@ -18954,7 +19334,7 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         "_stoch_weak":     stoch_weak_tag,
         "_stoch_note":     stoch_note,
         "_sweep_strength": sweep_strength or "NONE",
-        "_sl_source":      ("DEMAND" if _dz_long else ("SUPPLY" if _sz_short else ("HTFZ" if _rz_touch else ("OB" if in_ob else ("FVG" if in_fvg else "SWING"))))),
+        "_sl_source":      ((_fv_src if _fv_long else "DEMAND") if _dz_long else ("SUPPLY" if _sz_short else ("HTFZ" if _rz_touch else ("OB" if in_ob else ("FVG" if in_fvg else "SWING"))))),
         "_rsi_entry":      round(rsi, 2),
         "_btc_ltf_dir":    btc_ltf_dir,
         "_btcd_ltf_dir":   btcd_ltf_dir,
@@ -18985,7 +19365,9 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         print(f"  ⏩ [{label}] {pair} {_dir_chk} — hash match, sudah pernah dikirim, skip")
         return
 
-    if _dz_long:
+    if _fv_long:
+        _lg_stats["signals"] += 1
+    elif _dz_long:
         DZ_STATS["signals"] += 1
     if _sz_short:
         SZ_STATS["signals"] += 1
@@ -19036,7 +19418,8 @@ def analyze_pair(pair, mode, df_htf, df_ref, btc_bias, btcd_trend, session, sign
         "stoch_weak":     stoch_weak_tag,
         "stoch_note":     stoch_note,
         "sweep_strength": sweep_strength or "NONE",
-        "sl_source":      ("DEMAND" if _dz_long else ("SUPPLY" if _sz_short else ("HTFZ" if _rz_touch else ("OB" if in_ob else ("FVG" if in_fvg else "SWING"))))),
+        **{f"fvl_{_k}": _v for _k, _v in (_fv_info or {}).items()},   # fitur gap FVG-long (untuk analisis kausal di backtest CSV)
+        "sl_source":      ((_fv_src if _fv_long else "DEMAND") if _dz_long else ("SUPPLY" if _sz_short else ("HTFZ" if _rz_touch else ("OB" if in_ob else ("FVG" if in_fvg else "SWING"))))),
         "btc_bias":       btc_bias,
         "btcd_trend":     btcd_trend,
         "btc_ltf_dir":    btc_ltf_dir,
