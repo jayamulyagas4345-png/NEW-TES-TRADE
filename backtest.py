@@ -470,9 +470,13 @@ def install_patches():
 # ═════════════════════════════════════════════════════════════════════════════
 #  EKSEKUSI & MANAJEMEN POSISI
 # ═════════════════════════════════════════════════════════════════════════════
+FVL_COLS = ["fvl_tf", "fvl_gap_atr", "fvl_gap_pct", "fvl_age_bars", "fvl_imp_body", "fvl_imp_atr", "fvl_touch_depth", "fvl_touch_ago", "fvl_close_pos",
+            "fvl_touches", "fvl_zone_atr", "fvl_zone_pct", "fvl_span_bars", "fvl_last_touch_age", "fvl_sweep", "legacy_long", "mg_regime", "mg_dist", "mg_slope", "cc_dir", "cc_body"]
+
+
 def _csv_fields():
     base = list(bot._TRADE_LOG_CSV_FIELDS)          # sudah termasuk kolom versi bot
-    extra = ["bt_run_id", "bt_signal_ts", "bt_fill_ts", "adx_htf", "di_gap_htf", "ema_gap_htf", "htf_struct_ok", "htf_er"]
+    extra = ["bt_run_id", "bt_signal_ts", "bt_fill_ts", "adx_htf", "di_gap_htf", "ema_gap_htf", "htf_struct_ok", "htf_er"] + FVL_COLS
     return base + [c for c in extra if c not in base]
 
 
@@ -520,6 +524,7 @@ def _finish(pos, close_dt, close_price, close_type):
         "bt_fill_ts": pos["fill_dt"].isoformat(),
         "adx_htf": c.get("adx_htf", ""), "di_gap_htf": c.get("di_gap_htf", ""), "ema_gap_htf": c.get("ema_gap_htf", ""),
         "htf_struct_ok": c.get("htf_struct_ok", ""), "htf_er": c.get("htf_er", ""),
+        **{_k: c.get(_k, "") for _k in FVL_COLS},
     })
     row.update(bot._bot_version_fields())
     SIM.rows.append(row)
@@ -1012,7 +1017,7 @@ def summarize(rows, args, pairs, steps, n_open_end, errs):
     if EXP_SINGLE_TP:
         _cfg += f" | SINGLE_TP={bot.RR_GRADE_B:g}R (tanpa partial)"
     _cfg += f" | adx_max={getattr(bot, 'TREND_GATE_ADX_MAX', 0):g} fvg_only_block={'ON' if getattr(bot, 'ENTRY_BLOCK_FVG_ONLY', False) else 'OFF'}"
-    _cfg += f" | research={'ON' if getattr(bot, 'RESEARCH_MODE', False) else 'OFF'} retest_zone={getattr(bot, 'HTF_RETEST_ZONE_MODE', 0)}/src{getattr(bot, 'HTF_RETEST_ZONE_SRC', 0)}/pick{getattr(bot, 'RZ_OB_PICK', 0)} regime_aligned={'ON' if getattr(bot, 'REGIME_REQUIRE_ALIGNED', False) else 'OFF'} demand_long={getattr(bot, 'HTF_DEMAND_MODE', 0)} supply_short={getattr(bot, 'HTF_SUPPLY_MODE', 0)} supply_guard={'ON' if (getattr(bot, 'SZ_REQUIRE_BTC_NOT_UP', False) or getattr(bot, 'SZ_REQUIRE_HTF_DI', False)) else 'OFF'} struct_filter={'ON' if getattr(bot, 'STRUCT_FILTER_LTF', False) else 'OFF'} sl_buffer={getattr(bot, 'SL_BUFFER_ATR_MULT', 0):g}xATR dirs={'+'.join(sorted(getattr(bot, 'EDGE_ALLOWED_DIRS', [])))}"
+    _cfg += f" | research={'ON' if getattr(bot, 'RESEARCH_MODE', False) else 'OFF'} retest_zone={getattr(bot, 'HTF_RETEST_ZONE_MODE', 0)}/src{getattr(bot, 'HTF_RETEST_ZONE_SRC', 0)}/pick{getattr(bot, 'RZ_OB_PICK', 0)} regime_aligned={'ON' if getattr(bot, 'REGIME_REQUIRE_ALIGNED', False) else 'OFF'} demand_long={getattr(bot, 'HTF_DEMAND_MODE', 0)} supply_short={getattr(bot, 'HTF_SUPPLY_MODE', 0)} fvg_long={getattr(bot, 'HTF_FVG_LONG_MODE', 0)} sup_long={getattr(bot, 'HTF_SUPLONG_MODE', 0)} smc_long={getattr(bot, 'LEGACY_SMC_LONG_MODE', 0)} macro_guard={getattr(bot, 'MACRO_GUARD_MODE', 0)} confirm_candle={getattr(bot, 'ENTRY_CONFIRM_CANDLE_MODE', 0)} supply_guard={'ON' if (getattr(bot, 'SZ_REQUIRE_BTC_NOT_UP', False) or getattr(bot, 'SZ_REQUIRE_HTF_DI', False)) else 'OFF'} struct_filter={'ON' if getattr(bot, 'STRUCT_FILTER_LTF', False) else 'OFF'} sl_buffer={getattr(bot, 'SL_BUFFER_ATR_MULT', 0):g}xATR dirs={'+'.join(sorted(getattr(bot, 'EDGE_ALLOWED_DIRS', [])))}"
     L.append(f"Config    : {_cfg}")
     if getattr(args, "random_entry", False):
         L.append(f"MODE      : *** BASELINE ACAK *** seed={args.seed} prob={args.rand_prob:g} "
@@ -1143,6 +1148,16 @@ def main():
                     help="main.HTF_RETEST_ZONE_SRC: 0 = band level swing 1h | 1 = OB gaya LuxAlgo 1h | 2 = OB gaya LuxAlgo 30m | -1 = ikut file")
     ap.add_argument("--demand-long", type=int, default=-1,
                     help="main.HTF_DEMAND_MODE: 1 = LONG di demand 1D + reaksi buyer 30m (tanpa BOS/HH+HL) | 2 = demand 1W | 0 = off | -1 = ikut file")
+    ap.add_argument("--fvg-long", type=int, default=-1,
+                    help="main.HTF_FVG_LONG_MODE: 1 = LONG di FVG bullish 1H + reaksi buyer (SL di dasar gap, RR sama SHORT) | 2 = FVG 4H | 0 = off | -1 = ikut file")
+    ap.add_argument("--sup-long", type=int, default=-1,
+                    help="main.HTF_SUPLONG_MODE: 1 = LONG di zona support multi-touch 4H + konfirmasi candle (SL di bawah zona/ekor, RR sama SHORT) | 2 = zona 1D | 0 = off | -1 = ikut file")
+    ap.add_argument("--smc-long", type=int, default=-1,
+                    help="main.LEGACY_SMC_LONG_MODE: 1 = LONG pakai mesin SMC klasik tanpa gate rezim/tren (SHORT tidak berubah) | 2 = klasik penuh | 0 = off | -1 = ikut file")
+    ap.add_argument("--macro-guard", type=int, default=-1,
+                    help="main.MACRO_GUARD_MODE: 1 = blok SHORT saat tren harian BTC bull | 2 = + blok LONG saat bear | 0 = off (rezim tetap dicatat) | -1 = ikut file")
+    ap.add_argument("--confirm-candle", type=int, default=-1,
+                    help="main.ENTRY_CONFIRM_CANDLE_MODE: 1 = entry jalur OB/FVG hanya kalau candle tertutup terakhir searah | 2 = + body kuat | 0 = off | -1 = ikut file")
     ap.add_argument("--supply-short", type=int, default=-1,
                     help="main.HTF_SUPPLY_MODE: 1 = SHORT di supply (OB bearish LuxAlgo) zona 1H + reaksi seller 30m (tanpa BOS/LH+LL) | 2 = zona 4H | 3 = 1D | 4 = 1W | 0 = off | -1 = ikut file")
     ap.add_argument("--supply-guard", type=int, default=-1,
@@ -1208,6 +1223,16 @@ def main():
         bot.HTF_DEMAND_MODE = int(args.demand_long)
     if args.supply_short >= 0:
         bot.HTF_SUPPLY_MODE = int(args.supply_short)
+    if args.fvg_long >= 0:
+        bot.HTF_FVG_LONG_MODE = int(args.fvg_long)
+    if args.sup_long >= 0:
+        bot.HTF_SUPLONG_MODE = int(args.sup_long)
+    if args.smc_long >= 0:
+        bot.LEGACY_SMC_LONG_MODE = int(args.smc_long)
+    if args.macro_guard >= 0:
+        bot.MACRO_GUARD_MODE = int(args.macro_guard)
+    if args.confirm_candle >= 0:
+        bot.ENTRY_CONFIRM_CANDLE_MODE = int(args.confirm_candle)
     if args.supply_guard >= 0:
         bot.SZ_REQUIRE_BTC_NOT_UP = bool(args.supply_guard)
         bot.SZ_REQUIRE_HTF_DI = bool(args.supply_guard)
@@ -1352,6 +1377,26 @@ def main():
         text += ("\n\nDIAGNOSA DEMAND-LONG (mode %s):\n  dicek (tiap analisa)     : %d\n  data zona gagal/kurang   : %d\n"
                  "  tidak ada OB bullish     : %d\n  zona kesentuh + di atas  : %d\n  lolos reaksi buyer+bullish: %d\n  jadi sinyal              : %d"
                  % (bot.HTF_DEMAND_MODE, _z.get("checks", 0), _z.get("fetch_fail", 0), _z.get("no_bull_ob", 0), _z.get("touched", 0), _z.get("after_bos", 0), _z.get("signals", 0)))
+    if getattr(bot, "ENTRY_CONFIRM_CANDLE_MODE", 0):
+        text += "\n\nKONFIRMASI CANDLE (mode %s): ditolak %d" % (bot.ENTRY_CONFIRM_CANDLE_MODE, getattr(bot, "CC_STATS", {}).get("blocked", 0))
+    _g = getattr(bot, "MG_STATS", {})
+    text += ("\n\nMACRO GUARD (mode %s): rezim BTC 1d dihitung bull %d | bear %d | netral %d | data kurang %d | SHORT diblok %d | LONG diblok %d | error %d"
+             % (getattr(bot, "MACRO_GUARD_MODE", 0), _g.get("bull", 0), _g.get("bear", 0), _g.get("neutral", 0), _g.get("na", 0),
+                _g.get("block_short", 0), _g.get("block_long", 0), _g.get("errors", 0)))
+    if getattr(bot, "LEGACY_SMC_LONG_MODE", 0):
+        text += "\n\nDIAGNOSA LONG SMC-KLASIK (mode %s): jadi sinyal %d" % (bot.LEGACY_SMC_LONG_MODE, getattr(bot, "SMCL_STATS", {}).get("signals", 0))
+    if getattr(bot, "HTF_SUPLONG_MODE", 0):
+        _p = getattr(bot, "SPL_STATS", {})
+        text += ("\n\nDIAGNOSA SUPPORT-LONG (mode %s):\n  dicek (tiap analisa)     : %d\n  data zona gagal/kurang   : %d\n"
+                 "  tidak ada zona valid     : %d\n  zona tersentuh + di atas : %d\n  SL terlalu lebar (dibuang): %d\n  ditolak: BTC 15m turun   : %d\n"
+                 "  lolos konfirmasi candle  : %d\n  jadi sinyal              : %d\n  ERROR di fungsi cek      : %d"
+                 % (bot.HTF_SUPLONG_MODE, _p.get("checks", 0), _p.get("fetch_fail", 0), _p.get("no_zone", 0), _p.get("touched", 0), _p.get("sl_too_wide", 0), _p.get("block_btc", 0), _p.get("after_bos", 0), _p.get("signals", 0), _p.get("errors", 0)))
+    if getattr(bot, "HTF_FVG_LONG_MODE", 0):
+        _f = getattr(bot, "FVL_STATS", {})
+        text += ("\n\nDIAGNOSA FVG-LONG (mode %s):\n  dicek (tiap analisa)     : %d\n  data zona gagal/kurang   : %d\n"
+                 "  tidak ada FVG valid      : %d\n  gap kesentuh + di atas   : %d\n  ditolak: tren 1h melawan : %d\n  ditolak: BTC 15m turun   : %d\n"
+                 "  lolos reaksi buyer+bull  : %d\n  jadi sinyal              : %d\n  ERROR di fungsi cek      : %d"
+                 % (bot.HTF_FVG_LONG_MODE, _f.get("checks", 0), _f.get("fetch_fail", 0), _f.get("no_fvg", 0), _f.get("touched", 0), _f.get("block_di", 0), _f.get("block_btc", 0), _f.get("after_bos", 0), _f.get("signals", 0), _f.get("errors", 0)))
     if getattr(bot, "HTF_SUPPLY_MODE", 0):
         _s = getattr(bot, "SZ_STATS", {})
         text += ("\n\nDIAGNOSA SUPPLY-SHORT (mode %s):\n  dicek (tiap analisa)     : %d\n  data zona gagal/kurang   : %d\n"
