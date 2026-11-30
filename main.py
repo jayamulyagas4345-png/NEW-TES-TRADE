@@ -208,8 +208,6 @@ def _serialize_state() -> dict:
         "TP1_PARTIAL":               TP1_PARTIAL,
         "DAILY_LOSS_LIMIT_PCT":      DAILY_LOSS_LIMIT_PCT,
         "DAILY_WIN_LIMIT_PCT":       DAILY_WIN_LIMIT_PCT,
-        "MONTHLY_WIN_LIMIT_PCT":     MONTHLY_WIN_LIMIT_PCT,    # /maxmonthlywin (v86)
-        "MONTHLY_LOSS_LIMIT_PCT":    MONTHLY_LOSS_LIMIT_PCT,   # /maxmonthlyloss (v86)
         "MAX_TRADES_PER_DAY":        MAX_TRADES_PER_DAY,
         "_PAIR_SELECTION":           (list(_PAIR_SELECTION) if _PAIR_SELECTION else None),
         "EVAL_ENABLED":              EVAL_ENABLED,
@@ -255,7 +253,6 @@ def load_state():
     global STOCH_POSITION_GATE_ENABLED
     global _PAIR_SELECTION, EVAL_ENABLED, EVAL_STREAK_TRIGGER
     global DAILY_LOSS_LIMIT_PCT, DAILY_WIN_LIMIT_PCT
-    global MONTHLY_WIN_LIMIT_PCT, MONTHLY_LOSS_LIMIT_PCT
     global MAX_TRADES_PER_DAY, _trades_today_state
     global bot_state, _daily_limit_state, _sent_signal_hashes, _cooldown_map
     global _SUPER_SCALPER_MODE, _PRE_SUPERSCALPER_SNAPSHOT
@@ -319,8 +316,6 @@ def load_state():
             TP1_PARTIAL = 0.5
         DAILY_LOSS_LIMIT_PCT     = data.get("DAILY_LOSS_LIMIT_PCT",     DAILY_LOSS_LIMIT_PCT)
         DAILY_WIN_LIMIT_PCT      = data.get("DAILY_WIN_LIMIT_PCT",      DAILY_WIN_LIMIT_PCT)
-        MONTHLY_WIN_LIMIT_PCT    = data.get("MONTHLY_WIN_LIMIT_PCT",    MONTHLY_WIN_LIMIT_PCT)
-        MONTHLY_LOSS_LIMIT_PCT   = data.get("MONTHLY_LOSS_LIMIT_PCT",   MONTHLY_LOSS_LIMIT_PCT)
         try:
             MAX_TRADES_PER_DAY = max(0, int(data.get("MAX_TRADES_PER_DAY", MAX_TRADES_PER_DAY)))
         except Exception:
@@ -822,8 +817,7 @@ DAILY_WIN_LIMIT_PCT:  float = 2.0   # % max daily win dari total portfolio (0 = 
 # ── Limit MINGGUAN & BULANAN (v-limits 2026-11-17) ───────────────────────────
 # Dihitung dari balance awal minggu (Senin 00:00 UTC) / awal bulan (tgl 1 00:00 UTC), sama seperti
 # daily limit (balance-based; deposit/withdraw ikut terhitung). Kena limit → bot PAUSE sampai periode
-# berikutnya lalu auto-start. 0 = nonaktif. Bulanan (win & loss) kini bisa diatur lewat Telegram:
-# /maxmonthlywin dan /maxmonthlyloss (tersimpan di bot_state.json, menimpa angka di file ini).
+# berikutnya lalu auto-start. 0 = nonaktif. Diatur lewat file ini (tidak lewat Telegram).
 # CATATAN: pada start pertama, baseline minggu/bulan = balance saat bot pertama kali dicek.
 WEEKLY_LOSS_LIMIT_PCT:  float = 4.0   # pause sampai Senin depan kalau PnL minggu ini <= -4%
 MONTHLY_LOSS_LIMIT_PCT: float = 6.0   # pause sampai bulan depan kalau PnL bulan ini <= -6%
@@ -13645,9 +13639,9 @@ def _save_trade_log(log: list):
 #  VERSION STAMP — dicocokkan dengan Railway & GitHub
 #  EDIT 5 BARIS INI SETIAP KALI FILE DIUBAH (Claude juga wajib mengisinya tiap mengedit):
 # ══════════════════════════════════════════════════════════════════════════
-BOT_VERSION    = "v86-limit-bulanan"     # versi bot (ubah tiap rilis)
-BUILD_DATE     = "2026-11-30"             # tanggal upload ke GitHub (YYYY-MM-DD)
-LAST_EDIT      = "2026-11-30 22:49 WIB"   # tanggal & jam edit TERAKHIR file ini (WIB = UTC+7)
+BOT_VERSION    = "v85-petunjuk-backtest"     # versi bot (ubah tiap rilis)
+BUILD_DATE     = "2026-11-26"             # tanggal upload ke GitHub (YYYY-MM-DD)
+LAST_EDIT      = "2026-11-26 18:44 WIB"   # tanggal & jam edit TERAKHIR file ini (WIB = UTC+7)
 EDITED_BY      = "Claude - email akun: BELUM_DIISI"   # akun Claude (email) yang mengedit terakhir
 GITHUB_ACCOUNT = "ISI_AKUN_GITHUB_KAMU"   # cadangan manual jika Railway tidak mengisi owner repo
 # Sisanya otomatis dari env Railway (terisi jika deploy via integrasi GitHub).
@@ -16222,111 +16216,6 @@ def cmd_maxtradesperday(parts: list):
     save_state()
 
 
-def _cmd_monthly_limit(kind: str, parts: list):
-    """
-    Pengatur batas BULANAN lewat Telegram.
-      kind = "win"  → /maxmonthlywin <persen>   (target profit; kena → bot berhenti sampai bulan depan)
-      kind = "loss" → /maxmonthlyloss <persen>  (batas rugi;   kena → bot berhenti sampai bulan depan)
-    Angka 0 / off = mati. Hitungan: saldo sekarang vs saldo awal bulan (tgl 1, 00:00 UTC).
-    """
-    global MONTHLY_WIN_LIMIT_PCT, MONTHLY_LOSS_LIMIT_PCT, bot_paused
-    is_win   = (kind == "win")
-    cmd_name = "/maxmonthlywin" if is_win else "/maxmonthlyloss"
-    label    = "Target Profit Bulanan" if is_win else "Batas Rugi Bulanan"
-    pause_k  = "MONTHLY_WIN" if is_win else "MONTHLY_LOSS"
-    sign     = "+" if is_win else "-"
-
-    def _cur_val() -> float:
-        return MONTHLY_WIN_LIMIT_PCT if is_win else MONTHLY_LOSS_LIMIT_PCT
-
-    def _fmt(v: float) -> str:
-        return f"{sign}{v:g}%" if v > 0 else "OFF"
-
-    # progress bulan ini (saldo sekarang vs saldo awal bulan)
-    mob = _daily_limit_state.get("month_balance_open") or 0.0
-    cur_bal, mpct = None, None
-    try:
-        cur_bal = get_total_balance()
-    except Exception:
-        cur_bal = None
-    if cur_bal is not None and mob > 0:
-        mpct = (cur_bal - mob) / mob * 100.0
-
-    def _progress_line() -> str:
-        if mpct is None:
-            return "📊 Progress bulan ini: belum ada data (saldo awal bulan belum tercatat / API error)"
-        return f"📊 Progress bulan ini: <b>{mpct:+.2f}%</b> (saldo awal bulan {mob:.2f} USDT)"
-
-    if len(parts) < 2:
-        send_telegram_raw(
-            f"⚙️ <b>{label}</b>\n"
-            f"{'─'*34}\n"
-            f"Sekarang : <b>{_fmt(_cur_val())}</b>\n"
-            f"{_progress_line()}\n"
-            f"{'─'*34}\n"
-            f"Cara ubah: <code>{cmd_name} 10</code>  (0 = matikan)\n"
-            + ("Kalau target tercapai, bot berhenti trading sampai tanggal 1 bulan depan (UTC 00:00), lalu jalan lagi sendiri."
-               if is_win else
-               "Kalau batas rugi kena, bot berhenti trading sampai tanggal 1 bulan depan (UTC 00:00), lalu jalan lagi sendiri.")
-        )
-        return
-
-    raw = parts[1].strip().lower().replace("%", "").replace(",", ".")
-    try:
-        new_val = 0.0 if raw in ("off", "mati", "nonaktif") else float(raw)
-    except ValueError:
-        send_telegram_raw(f"⚠️ Masukkan angka persen. Contoh: <code>{cmd_name} 10</code> (0 = matikan)")
-        return
-    if not (0.0 <= new_val <= 100.0):
-        send_telegram_raw("⚠️ Angka harus antara <b>0</b> (mati) sampai <b>100</b> persen.")
-        return
-
-    old_val = _cur_val()
-    if is_win:
-        MONTHLY_WIN_LIMIT_PCT = new_val
-    else:
-        MONTHLY_LOSS_LIMIT_PCT = new_val
-
-    # Kalau bot sedang berhenti karena batas BULANAN jenis ini, dan angka baru sudah tidak
-    # kena (dimatikan / dinaikkan di atas progress sekarang) → lepas berhentinya, bot jalan lagi.
-    note = ""
-    if _daily_limit_state.get("period_pause_kind") == pause_k:
-        still_hit = False
-        if new_val > 0 and mpct is not None:
-            still_hit = (mpct >= new_val) if is_win else (mpct <= -new_val)
-        elif new_val > 0 and mpct is None:
-            still_hit = True   # tidak bisa memastikan → biarkan tetap berhenti (aman)
-        if still_hit:
-            note = "\n⏸ Bot <b>tetap berhenti</b>: progress bulan ini masih di luar angka baru."
-        else:
-            _daily_limit_state["period_pause_kind"] = None
-            bot_paused = False
-            note = "\n▶️ Bot <b>jalan lagi</b>: angka baru sudah tidak kena (tadi berhenti karena batas ini)."
-
-    send_telegram_raw(
-        f"✅ <b>{label} Diubah</b>\n"
-        f"{'─'*34}\n"
-        f"Sebelum : <b>{_fmt(old_val)}</b>\n"
-        f"Sekarang: <b>{_fmt(new_val)}</b>\n"
-        f"{_progress_line()}\n"
-        f"{'─'*34}\n"
-        f"🕛 Dihitung per bulan kalender UTC, reset otomatis tanggal 1.{note}\n"
-        f"🧪 <code>/backtest</code> otomatis ikut angka ini."
-    )
-    print(f"⚙️ {pause_k}_LIMIT_PCT diubah: {_fmt(old_val)} → {_fmt(new_val)}")
-    save_state()
-
-
-def cmd_maxmonthlywin(parts: list):
-    """/maxmonthlywin <persen> — target profit bulanan; tercapai → bot berhenti sampai bulan depan."""
-    _cmd_monthly_limit("win", parts)
-
-
-def cmd_maxmonthlyloss(parts: list):
-    """/maxmonthlyloss <persen> — batas rugi bulanan; kena → bot berhenti sampai bulan depan."""
-    _cmd_monthly_limit("loss", parts)
-
-
 def cmd_changeliveordemo():
     """
     /changeliveordemo
@@ -16824,41 +16713,11 @@ def _backtest_build_cmd(days: int, pairs: str, out_dir: str, end: str = "", rand
     # sebelumnya selalu pakai MAX_OPEN=1 dari backtest.py. Sekarang ikut MAX_OPEN_TRADES live.
     if "--max-open" not in (extra or []):
         cmd += ["--max-open", str(int(MAX_OPEN_TRADES))]
-    # 2026-11-30: backtest juga ikut SEMUA batas & risiko live (sebelumnya semua batas = OFF kecuali
-    # diketik manual). Token manual (dl5 / mw10 / ml0 ...) tetap menang; angka 0 = matikan batas itu.
-    _ex = list(extra or [])
-    _live = [
-        ("--risk",             float(MAX_SL_LOSS_PCT) * 100.0, True),   # /setmarginratio (persen per trade)
-        ("--daily-loss-pct",   DAILY_LOSS_LIMIT_PCT,           False),
-        ("--daily-win-pct",    DAILY_WIN_LIMIT_PCT,            False),
-        ("--weekly-loss-pct",  WEEKLY_LOSS_LIMIT_PCT,          False),
-        ("--monthly-loss-pct", MONTHLY_LOSS_LIMIT_PCT,         False),   # /maxmonthlyloss
-        ("--monthly-win-pct",  MONTHLY_WIN_LIMIT_PCT,          False),   # /maxmonthlywin
-        ("--max-trades-day",   int(MAX_TRADES_PER_DAY),        False),   # /maxtradesperday
-    ]
-    for _flag, _val, _always in _live:
-        if _flag in _ex:
-            continue
-        if _val and _val > 0:
-            cmd += [_flag, (str(int(_val)) if _flag == "--max-trades-day" else f"{_val:g}")]
     if rand_seed is not None:
         cmd += ["--random-entry", "--seed", str(int(rand_seed))]
     if extra:
         cmd += list(extra)
     return cmd
-
-
-def _backtest_limits_text(cmd: list) -> str:
-    """Ringkas batas yang dipakai backtest ini (dibaca dari argumen yang benar-benar dikirim)."""
-    def _g(flag, default="OFF", suffix="%"):
-        try:
-            v = cmd[cmd.index(flag) + 1]
-            return default if float(v) <= 0 else f"{v}{suffix}"
-        except Exception:
-            return default
-    return (f"risiko/trade {_g('--risk', '-')} | loss harian {_g('--daily-loss-pct')} | win harian {_g('--daily-win-pct')} | "
-            f"loss mingguan {_g('--weekly-loss-pct')} | loss bulanan {_g('--monthly-loss-pct')} | "
-            f"win bulanan {_g('--monthly-win-pct')} | max trade/hari {_g('--max-trades-day', suffix='')}")
 
 
 def _backtest_send_result(summary_path: str, csv_path: str):
@@ -16956,8 +16815,6 @@ def cmd_backtest(parts):
       /backtest 30 15 sz1  → SHORT di supply (OB merah LuxAlgo) 1H + reaksi seller (tanpa BOS) | sz2=4H sz3=1D sz4=1W
       /backtest 30 15 sz1 sg0 → sama, tapi pengaman SHORT (BTC naik / tren 1h melawan) DIMATIKAN, untuk pembanding
     /backtest status | stop | last
-    BATAS (loss/win harian, loss mingguan, loss/win bulanan, max trade/hari, risiko per trade) otomatis
-    ikut setelan bot live. Mau beda? ketik token: dl<%> dw<%> wl<%> ml<%> mw<%> mt<n> rk<%> (0 = matikan batas itu).
     Berjalan sebagai proses TERPISAH (backtest.py) — tidak menyentuh trade_log.json,
     bot_state.json, atau order Binance. Log tersimpan di <data_dir>/backtests/.
     """
@@ -17163,7 +17020,6 @@ def cmd_backtest(parts):
         f"🧪 <b>Backtest dimulai</b>\n"
         f"Periode: {days} hari | Pair: {pairs}"
         + (f" | MODE {mode_label}" if mode_label else "") + "\n"
-        f"Batas ikut bot live: " + _backtest_limits_text(cmd) + "\n"
         f"Berjalan terpisah dari trading live — log TIDAK bercampur dengan trade_log.\n"
         f"Bisa lama (menit). Perintah: <code>/backtest status</code>, <code>/backtest stop</code>."
     )
@@ -17399,10 +17255,6 @@ def handle_command(text: str):
         cmd_setscoreupto(parts)
     elif cmd in ("/maxtradesperday", "/maxtradeperday", "/maxtradeday"):
         cmd_maxtradesperday(parts)
-    elif cmd in ("/maxmonthlywin", "/monthlywin", "/maxwinbulanan"):
-        cmd_maxmonthlywin(parts)
-    elif cmd in ("/maxmonthlyloss", "/monthlyloss", "/maxlossbulanan"):
-        cmd_maxmonthlyloss(parts)
     elif cmd == "/changeliveordemo":
         cmd_changeliveordemo()
     elif cmd in ("/togglestochgate", "/togglestoch"):
@@ -17511,15 +17363,6 @@ def handle_command(text: str):
             "  Batas jumlah trade yang boleh DIBUKA per hari UTC (0 = tanpa batas).\n"
             "  Yang dihitung hanya order yang TERISI; reset otomatis UTC 00:00,\n"
             "  contoh: <code>/maxtradesperday 5</code>\n\n"
-            "/maxmonthlywin &lt;persen&gt;\n"
-            "  Target profit BULANAN. Kalau tercapai, bot berhenti trading sampai tanggal 1\n"
-            "  bulan depan (UTC 00:00), lalu jalan lagi sendiri. 0 = mati.\n"
-            "  <code>/maxmonthlywin 10</code> → berhenti kalau bulan ini sudah +10%\n"
-            "  <code>/maxmonthlywin</code> → lihat angka sekarang + progress bulan ini\n\n"
-            "/maxmonthlyloss &lt;persen&gt;\n"
-            "  Batas rugi BULANAN, cara kerjanya sama. <code>/maxmonthlyloss 6</code>\n"
-            "  <i>/backtest otomatis ikut semua batas ini (harian, mingguan, bulanan, max trade/hari,\n"
-            "  risiko per trade).</i>\n\n"
             "/changeliveordemo\n"
             "  Toggle mode LIVE ↔ DEMO (testnet/mainnet)\n"
             "  ⚠️ LIVE = uang asli! Bot otomatis cek & kirim IP publik untuk di-whitelist.\n\n"
